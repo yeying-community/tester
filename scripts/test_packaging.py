@@ -209,8 +209,20 @@ class PackageContractTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
 
     def test_stale_or_foreign_pid_is_never_owned(self):
-        runtime = module("service-runtime")
-        self.assertFalse(runtime.owned(os.getpid()))
+        with tempfile.TemporaryDirectory() as folder:
+            pidfile = Path(folder) / "control.pid"
+            pidfile.write_text(str(os.getpid()))
+            config = Path(folder) / "runtime.json"
+            config.write_text(json.dumps({"TESTER_PID_FILE": str(pidfile),
+                                          "TESTER_LOCK_FILE": str(Path(folder) / "run.lock")}))
+            result = subprocess.run(["bash", str(ROOT / "scripts/starter.sh"), "stop",
+                                     "--config", str(config)], capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"ownership mismatch", result.stderr)
+            self.assertTrue(pidfile.exists())
+
+
+from tests.postgres_fixture import isolated_database
 
 
 class ArtifactServiceTests(unittest.TestCase):
@@ -225,6 +237,7 @@ class ArtifactServiceTests(unittest.TestCase):
             projects.write_text(json.dumps({"projects": {"router": {"repo": "/not-a-checkout", "enabled": False}}}))
             config = root / "runtime.json"
             config.write_text(json.dumps({
+                "TESTER_DATABASE_URL_FILE": isolated_database(self, root),
                 "TESTER_CONTROL_CONFIG": str(projects),
                 "TESTER_CONTROL_HOST": "127.0.0.1",
                 "TESTER_CONTROL_PORT": str(port),
@@ -272,6 +285,7 @@ class ArtifactServiceTests(unittest.TestCase):
             projects.write_text(json.dumps({"projects": {"router": {"repo": "/not-a-checkout", "enabled": False}}}))
             config = root / "runtime.json"
             config.write_text(json.dumps({
+                "TESTER_DATABASE_URL_FILE": isolated_database(self, root),
                 "TESTER_CONTROL_CONFIG": str(projects),
                 "TESTER_CONTROL_HOST": "127.0.0.1",
                 "TESTER_CONTROL_PORT": str(port),
