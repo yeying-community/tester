@@ -159,8 +159,8 @@ test.describe(localizedTitle("【任务管理】项目/任务/工作流程 (API)
     }
   });
 
-  // PJ-077 通过 flow_item_id 流转任务状态
-  test(localizedTitle("【工作流与状态流转 / API】 PJ-077 通过 flow_item_id 流转任务状态", "PJ-077 transition a task via flow_item_id; reaching an end state completes it"), async () => {
+  // PJ-077 通过 flow_item_id 沿当前状态允许的 turns 流转任务状态
+  test(localizedTitle("【工作流与状态流转 / API】 PJ-077 通过 flow_item_id 流转任务状态", "PJ-077 follows reachable flow_item_id transitions and completes the task"), async () => {
     const { id: pid } = await createProject(baseURL!, user.token, { name: `流转${Date.now() % 100000}`, flow: 'open' });
     const cid = await firstColumnId(baseURL!, user.token, pid);
     const { id: tid } = await addTask(baseURL!, user.token, {
@@ -170,33 +170,31 @@ test.describe(localizedTitle("【任务管理】项目/任务/工作流程 (API)
       ownerId: user.userid,
     });
 
-    const flow = await apiGet(baseURL!, `/api/project/task/flow?task_id=${tid}`, user.token);
-    const turns: any[] = flow.data?.turns ?? [];
-    const progress = turns.find((t) => t.status === 'progress');
-    expect(progress, 'expected a "progress" turn').toBeTruthy();
+    const transitionTo = async (name: string) => {
+      const flow = await apiGet(baseURL!, `/api/project/task/flow?task_id=${tid}`, user.token);
+      expect(flow.ret, flow.msg).toBe(1);
+      const states = flow.data.turns as Array<{
+        id: number;
+        name: string;
+        turns: number[];
+      }>;
+      const current = states.find((state) => state.id === Number(flow.data.flow_item_id));
+      expect(current, 'the API returns the task current workflow state').toBeTruthy();
+      const reachableIds = new Set(current!.turns.map(Number));
+      const target = states.find((state) => state.name === name && reachableIds.has(state.id));
+      expect(target, `expected ${name} to be reachable from ${current!.name}`).toBeTruthy();
+      const moved = await apiPost(baseURL!, '/api/project/task/update', {
+        task_id: tid, flow_item_id: target!.id,
+      }, user.token);
+      expect(moved.ret, moved.msg).toBe(1);
+      expect(moved.msg).toBe('修改成功');
+      expect(Number(moved.data.flow_item_id)).toBe(Number(target!.id));
+      expect(Boolean(moved.data.complete_at)).toBe(name === '已完成');
+    };
 
-    const moved = await apiPost(
-      baseURL!,
-      '/api/project/task/update',
-      { task_id: tid, flow_item_id: progress.id },
-      user.token,
-    );
-    expect(moved.ret).toBe(1);
-    expect(moved.msg).toBe('修改成功');
-    expect(Number(moved.data.flow_item_id)).toBe(Number(progress.id));
-
-    // Now move to an end state — the task should auto-complete.
-    const flow2 = await apiGet(baseURL!, `/api/project/task/flow?task_id=${tid}`, user.token);
-    const endTurn = (flow2.data?.turns ?? []).find((t: any) => t.status === 'end');
-    expect(endTurn, 'expected an "end" turn').toBeTruthy();
-    const ended = await apiPost(
-      baseURL!,
-      '/api/project/task/update',
-      { task_id: tid, flow_item_id: endTurn.id },
-      user.token,
-    );
-    expect(ended.ret).toBe(1);
-    expect(ended.data.complete_at).toBeTruthy();
+    await transitionTo('进行中');
+    await transitionTo('待验收');
+    await transitionTo('已完成');
   });
 
   // PJ-083 修改项目成员列表

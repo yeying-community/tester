@@ -40,15 +40,30 @@ class LocalSourceModeTests(unittest.TestCase):
     def test_chat_source_server_uses_the_isolated_port_directly(self):
         manager = load_manager()
         source = {"chat": Path("/source/chat")}
-        with mock.patch.dict(os.environ, {"CHAT_ENABLE_TOOLS": "0"}):
+        with mock.patch.dict(os.environ, {"CHAT_ENABLE_TOOLS": "0", "TESTER_CHAT_NODE_BIN": ""}):
             cwd, command, extra_env = manager.command_for(
                 "chat-web", source, {"CHAT_BASE_URL": 13020}
             )
 
         self.assertEqual(cwd, Path("/source/chat"))
-        self.assertEqual(command[:3], ["node_modules/.bin/next", "dev", "--webpack"])
+        self.assertEqual(command[:4], ["node", "node_modules/next/dist/bin/next", "dev", "--webpack"])
         self.assertEqual(command[-2:], ["--port", "13020"])
         self.assertEqual(extra_env, {"PORT": "13020", "ENABLE_TOOLS": "0"})
+
+    def test_chat_source_server_uses_configured_compatible_node_binary(self):
+        manager = load_manager()
+        source = {"chat": Path("/source/chat")}
+        with mock.patch.dict(os.environ, {"TESTER_CHAT_NODE_BIN": "/usr/local/bin/node"}):
+            _, command, _ = manager.command_for(
+                "chat-web", source, {"CHAT_BASE_URL": 13020}
+            )
+
+        self.assertEqual(command[:3], ["/usr/local/bin/node", "node_modules/next/dist/bin/next", "dev"])
+
+    def test_runtime_template_pins_chat_to_the_compatible_node_binary(self):
+        template = json.loads((ROOT / "runtime.json.template").read_text(encoding="utf-8"))
+
+        self.assertEqual(template["TESTER_CHAT_NODE_BIN"], "/usr/local/bin/node")
 
     def test_repository_readiness_prefers_community_upstream_main(self):
         path = ROOT / "scripts/local_test_readiness.py"
@@ -339,6 +354,7 @@ class LocalSourceModeTests(unittest.TestCase):
             original.write_text(
                 "module.exports = { app: { port: 8100, corsAllowedOrigins: [] }, "
                 "issuer: { baseUrl: 'http://localhost:8100' }, "
+                "ucan: { aud: 'did:web:localhost:8100' }, "
                 "identity: { publicBaseUrl: 'http://localhost:8100', "
                 "webauthn: { origin: 'http://identity.localhost:8991', rpId: 'identity.localhost' } } };\n"
             )
@@ -347,6 +363,7 @@ class LocalSourceModeTests(unittest.TestCase):
                 "node", "-e",
                 "const c=require(process.argv[1]); console.log(JSON.stringify({port:c.app.port, "
                 "issuer:c.issuer.baseUrl, public:c.identity.publicBaseUrl, "
+                "ucanAudience:c.ucan.aud, "
                 "origin:c.identity.webauthn.origin, rpId:c.identity.webauthn.rpId, "
                 "cors:c.app.corsAllowedOrigins}))",
                 str(generated),
@@ -355,6 +372,7 @@ class LocalSourceModeTests(unittest.TestCase):
             self.assertEqual(values["port"], 18100)
             self.assertEqual(values["issuer"], "http://127.0.0.1:18100")
             self.assertEqual(values["public"], "http://localhost:18991")
+            self.assertEqual(values["ucanAudience"], "did:web:localhost:18100")
             self.assertEqual(values["origin"], manager.node_web_origin(18991))
             self.assertEqual(values["rpId"], "localhost")
             self.assertIn("http://127.0.0.1:18991", values["cors"])
@@ -389,7 +407,7 @@ class LocalSourceModeTests(unittest.TestCase):
             self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
     def test_public_local_source_docs_do_not_contain_ip_addresses(self):
-        for path in (ROOT / "docs/local-source-mode.md", ROOT / "local-test-dependencies.json"):
+        for path in (ROOT / "docs/operations/local-source-mode.md", ROOT / "local-test-dependencies.json"):
             self.assertIsNone(re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", path.read_text()), path)
 
     def test_main_worktree_is_detached_from_dirty_original_checkout(self):

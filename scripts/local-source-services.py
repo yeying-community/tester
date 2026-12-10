@@ -572,6 +572,7 @@ def write_node_runtime_config(original_config: Path, worktree_config: Path, api_
         "app: { ...source.app, port: " + str(api_port) + ", "
         "corsAllowedOrigins: [...new Set([...(source.app?.corsAllowedOrigins || []), ...origins])] }, "
         "issuer: { ...source.issuer, baseUrl: " + json.dumps(api_origin) + " }, "
+        "ucan: { ...source.ucan, aud: " + json.dumps(f"did:web:localhost:{api_port}") + " }, "
         "identity: { ...source.identity, publicBaseUrl: " + json.dumps(web_origin) + ", "
         "webauthn: { ...source.identity?.webauthn, rpId: 'localhost', origin: " + json.dumps(web_origin) + " } } };\n",
         encoding="utf-8",
@@ -845,8 +846,9 @@ def command_for(name: str, sources: dict[str, Path], ports: dict[str, int], ware
     if name == "warehouse-web":
         return repo("warehouse") / "web", ["npm", "run", "dev", "--", "--host", "127.0.0.1", "--port", str(ports["WAREHOUSE_BASE_URL"])], {"VITE_API_BASE": ""}
     if name == "chat-web":
+        node_bin = os.environ.get("TESTER_CHAT_NODE_BIN", "").strip() or "node"
         return repo("chat"), [
-            "node_modules/.bin/next", "dev", "--webpack", "--hostname", "127.0.0.1",
+            node_bin, "node_modules/next/dist/bin/next", "dev", "--webpack", "--hostname", "127.0.0.1",
             "--port", str(ports["CHAT_BASE_URL"]),
         ], {
             "PORT": str(ports["CHAT_BASE_URL"]),
@@ -1077,6 +1079,8 @@ def start(args: argparse.Namespace) -> int:
                  if key != "MARKETPLACE_LOCAL_BASE_URL" or "marketplace-static" in services}
     if "node-web" in services:
         overrides["NODE_BASE_URL"] = node_web_origin(ports["NODE_BASE_URL"])
+    if "wallet" in projects:
+        overrides["WALLET_MPC_LOCAL_URL"] = overrides["NODE_API_URL"]
     if "social" in projects:
         overrides["SOCIAL_SIWE_DOMAIN"] = urlparse(overrides["SOCIAL_WEB_URL"]).netloc
         overrides["SOCIAL_RTC_URL"] = overrides["SOCIAL_RTC_PORT"]
