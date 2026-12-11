@@ -83,6 +83,7 @@ function writeResponse(response: ServerResponse, model: string, id: string, text
 async function startUpstream() {
   const calls: Array<{ channel: UpstreamChannel; body: ResponsesBody; responseID: string }> = [];
   let primaryExhausted = false;
+  let primaryBehavior: 'normal' | 'hold' | 'unavailable' = 'normal';
   let rejectedBackupItem: string | undefined;
   const server = createServer(async (request, response) => {
     if (request.method === 'GET' && request.url === '/v1/models') {
@@ -121,6 +122,13 @@ async function startUpstream() {
 
     const id = randomUUID().replaceAll('-', '');
     calls.push({ channel, body, responseID: `resp_${id}` });
+    if (channel === 'primary' && primaryBehavior === 'hold') return;
+    if (channel === 'primary' && primaryBehavior === 'unavailable') {
+      response.writeHead(503, { 'content-type': 'application/json' }).end(
+        JSON.stringify({ error: { type: 'server_error', message: 'Temporary upstream failure' } }),
+      );
+      return;
+    }
     if (channel === 'primary' && primaryExhausted) {
       response.writeHead(429, { 'content-type': 'application/json' }).end(
         JSON.stringify({
@@ -155,6 +163,7 @@ async function startUpstream() {
   return {
     ...listener,
     calls,
+    setPrimaryBehavior: (value: typeof primaryBehavior) => { primaryBehavior = value; },
     rejectBackupItem: (id: string) => {
       rejectedBackupItem = id;
     },
@@ -169,6 +178,11 @@ export async function withResponsesFixture(
     routerURL: string;
     model: string;
     key: string;
+    preferBackup: () => Promise<void>;
+    primaryChannelID: string;
+    backupChannelID: string;
+    groupID: string;
+    adminToken: string;
     upstream: Awaited<ReturnType<typeof startUpstream>>;
   }) => Promise<void>,
 ) {
@@ -309,7 +323,13 @@ export async function withResponsesFixture(
     );
     tokenID = token.id;
     upstream.calls.length = 0;
-    await run({ routerURL, key: token.key, model, upstream });
+    const preferBackup = async () => {
+      await successful(await admin.put(`/api/v1/admin/group/${group.id}/channels`, {
+        data: { channels: fixtureRows.channelIDs.map((id, i) => ({ id, bound: true, priority: i === 0 ? 100 : 300 })) },
+      }), 'Change group channel priority');
+    };
+    await run({ routerURL, key: token.key, model, upstream, preferBackup,
+      primaryChannelID: fixtureRows.channelIDs[0]!, backupChannelID: fixtureRows.channelIDs[1]!, groupID: group.id, adminToken: adminWallet.token });
   } finally {
     try {
       if (tokenID) {

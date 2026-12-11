@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run selected community services directly from source checkouts.
 
-The manager never starts or resets middleware. It requires middleware to be
+The manager leaves shared middleware running. It requires middleware to be
 ready, materializes clean detached worktrees at each repository's community
 main, starts product processes from those worktrees, and records exactly what
 it started so the test runner can stop them afterwards.
@@ -163,6 +163,23 @@ def should_update_node_identity_redirect(projects: list[str]) -> bool:
 
 def should_create_node_fixture(services: list[str]) -> bool:
     return "node-api" in services
+
+
+def start_router_redis_fixture(database: str, started: list[dict], image: str) -> str:
+    name = database.replace("tester_router_e2e_", "tester-router-redis-")
+    subprocess.run(
+        ["docker", "run", "--detach", "--rm", "--name", name, "--publish", "127.0.0.1::6379",
+         image, "redis-server", "--save", "", "--appendonly", "no"],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+    started.append({"name": "router-redis", "container": name})
+    address = subprocess.check_output(["docker", "port", name, "6379/tcp"], text=True).strip()
+    host, port = address.rsplit(":", 1)
+    if host != "127.0.0.1" or not port.isdecimal():
+        raise RuntimeError("Router Redis fixture must listen on loopback")
+    url = f"redis://{address}"
+    wait_port(url, timeout=15)
+    return url
 
 
 def create_router_test_database(source_config: Path, database: str) -> None:
@@ -991,6 +1008,26 @@ def wait_port(url: str, timeout: float | None = None) -> None:
     raise RuntimeError(f"service did not open {parsed.hostname}:{parsed.port} within {int(wait_seconds)}s")
 
 
+def start_router_peer(cwd: Path, runtime: Path, logs: Path, config: Path, env: dict, started: list) -> str:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    peer_config = runtime / "configs/router-peer.yaml"
+    private_yaml_copy(config, peer_config, {
+        "server": {"port": port, "log_dir": str(logs / "router-peer")},
+        "node": {"type": "slave"}, "cache": {"memory_cache_enabled": True},
+    })
+    command = ["build/router", "--config", str(peer_config), "--port", str(port)]
+    with (logs / "router-peer.log").open("a", encoding="utf-8") as stream:
+        peer = subprocess.Popen(command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    started.append({"name": "router-peer", "pid": peer.pid, "cwd": str(cwd), "command": command})
+    url = f"http://127.0.0.1:{port}"
+    wait_port(url)
+    verify_router_listener(url)
+    return url
+
+
 def verify_router_listener(url: str) -> None:
     port = urlparse(url).port
     if shutil.which("ss"):
@@ -1113,7 +1150,14 @@ def start(args: argparse.Namespace) -> int:
     services.sort(key=lambda name: order.get(name, 999))
     started: list[dict] = []
     started_groups: set[str] = set()
-    env = service_env(overrides)
+    # Keep the private Tester environment available to every local product
+    # process.  The source-mode runner previously used only the generated
+    # loopback overrides here, which silently dropped BYOK credentials and
+    # other product-specific settings from TESTER_ENV_FILE.  Router then
+    # started without its personal upstream and Chat could not provision a
+    # live Router token.  Generated values must win over the file values so
+    # each batch still uses its isolated ports and databases.
+    env = service_env({**base, **overrides})
     configure_maven_mirror(args.runtime, env)
     for project, repo in sources.items():
         prepare_dependencies(project, repo, services, args.runtime, env, logs)
@@ -1141,7 +1185,14 @@ def start(args: argparse.Namespace) -> int:
             router_config = sources["router"] / "config.yaml"
             configure_router_identity_callback(router_config, overrides["ROUTER_BASE_URL"])
         if database_names.get("router"):
-            create_router_test_database(sources["router"] / "config.yaml", database_names["router"])
+            router_config = sources["router"] / "config.yaml"
+            router_redis = start_router_redis_fixture(
+                database_names["router"], started, env.get("TESTER_ROUTER_REDIS_IMAGE") or "redis:7.2.6-alpine",
+            )
+            private_yaml_copy(router_config, router_config, {
+                "redis": {"conn_string": router_redis + "/0", "master_name": "", "password": ""},
+            })
+            create_router_test_database(router_config, database_names["router"])
             local_databases.append({"engine": "postgres", "name": database_names["router"]})
             if "router" in projects:
                 router_config = sources["router"] / "config.yaml"
@@ -1149,7 +1200,9 @@ def start(args: argparse.Namespace) -> int:
                 callback_token = secrets.token_urlsafe(32)
                 private_yaml_copy(router_config, router_config, {
                     "database": {"log_sql_dsn": ""},
+                    "feature": {"debug": False},
                     "rate_limit": {"critical_rate_limit_duration_seconds": 2},
+                    "metrics": {"enabled": True, "queue_size": 10, "success_rate_threshold": 0.8, "auto_recover_after_seconds": 4},
                     "operation": {"top_up_mode": "redirect", "top_up_link": overrides["ROUTER_BASE_URL"] + "/fixture-cashier",
                                   "top_up_sign_secret": secrets.token_urlsafe(32), "top_up_callback_token": callback_token,
                                   "top_up_api_create_url": "", "top_up_api_query_url": ""},
@@ -1180,7 +1233,7 @@ def start(args: argparse.Namespace) -> int:
             if not cwd.is_dir():
                 raise RuntimeError(f"source directory is missing for {name}: {cwd}")
             project = next((item for item in ("node", "router", "warehouse", "chat", "social", "project", "knowledge", "orchestrator") if item in cwd.parts), None)
-            process_env = service_env(overrides, extra_env)
+            process_env = service_env({**base, **overrides}, extra_env)
             if name in SOCIAL_BACKEND_SERVICES:
                 app_id = str(uuid4())
                 callback = overrides["SOCIAL_WEB_URL"] + "/api/identity/callback"
@@ -1285,6 +1338,9 @@ def start(args: argparse.Namespace) -> int:
                     cwd, source_root, args.runtime, shas["chat"], ports, logs, process_env, started,
                 )
             if name == "router-api" and router_test_env:
+                router_test_env["ROUTER_PEER_BASE_URL"] = start_router_peer(
+                    cwd, args.runtime, logs, router_config, process_env, started,
+                )
                 # The opposite startup flags need a separate process and schema.
                 with socket.socket() as listener:
                     listener.bind(("127.0.0.1", 0))
@@ -1296,9 +1352,8 @@ def start(args: argparse.Namespace) -> int:
                 private_yaml_copy(router_config, restricted_config, {
                     "server": {"port": restricted_port},
                     "auth": {"auto_register_enabled": False},
+                    "redis": {"conn_string": router_redis + "/1"},
                     "feature": {"disable_openai_compat": True, "debug": False},
-                    "redis": {"conn_string": ""},
-                    "cache": {"type": "local"},
                     "rate_limit": {"critical_rate_limit_duration_seconds": 30},
                     "database": {"sql_dsn": dsn_with_database(yaml_scalar(router_config, "database", "sql_dsn"), restricted_db)},
                 })
@@ -1382,6 +1437,12 @@ def stop(args: argparse.Namespace) -> int:
 
 
 def stop_item(item: dict) -> None:
+    if item.get("name") == "router-redis":
+        name = item.get("container", "")
+        if not re.fullmatch(r"tester-router-redis-[a-f0-9]{8}", name):
+            raise RuntimeError("invalid Router Redis fixture name")
+        subprocess.run(["docker", "rm", "--force", name], check=False, stdout=subprocess.DEVNULL)
+        return
     cwd = Path(item["cwd"])
     command = item.get("command", [])
     if command and command[0] == "scripts/starter.sh":
