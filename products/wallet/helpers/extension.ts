@@ -45,6 +45,8 @@ export interface WalletContext {
 export interface WalletContextOptions {
   /** Override headed/headless. Defaults to `PWHEADLESS !== '0'`. */
   headless?: boolean;
+  /** Reopen an existing profile to exercise browser or service-worker restarts. */
+  userDataDir?: string;
   /** Forwarded to chromium.launchPersistentContext. Defaults are sensible
    *  for MV3 extension loading; only override for debugging. */
   launchOptions?: Omit<LaunchOptions, 'headless' | 'channel' | 'args'>;
@@ -90,7 +92,7 @@ export function resolveWalletExtensionPath(): string {
 export async function loadWalletContext(options: WalletContextOptions = {}): Promise<WalletContext> {
   const extensionPath = resolveWalletExtensionPath();
   const headless = options.headless ?? !HEADED;
-  const userDataDir = mkdtempSync(join(tmpdir(), 'yeying-wallet-e2e-'));
+  const userDataDir = options.userDataDir || mkdtempSync(join(tmpdir(), 'yeying-wallet-e2e-'));
 
   // Mirrors the launch flags from
   // wallet/tests/e2e/extension-smoke.test.mjs (which is the source of
