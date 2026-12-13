@@ -31,6 +31,15 @@ async function participant(label: string) {
   }
 }
 
+async function reopenParticipant(member: Participant) {
+  // Keep the same fixture object so teardown closes the new context on failure, too.
+  const reopened = await loadWalletContext({ userDataDir: member.userDataDir });
+  Object.assign(member, reopened);
+  member.page = await member.context.newPage();
+  await member.page.goto(`chrome-extension://${member.extensionId}/icon16.png`);
+  await send(member.page, 'UNLOCK_WALLET', { password });
+}
+
 type Participant = Awaited<ReturnType<typeof participant>>;
 type Members = [Participant, Participant, ...Participant[]];
 type Group = { members: Members; walletId: string; address: string };
@@ -68,7 +77,8 @@ async function createGroup(members: Members, threshold: number): Promise<Group> 
     const diagnoses = await Promise.all(members.map(async ({ page }) =>
       (await send(page, 'MPC_DIAGNOSE_WALLET', { walletId: wallet.id })).diagnosis));
     if (diagnoses.some(d => d.auxInfoStatus === 'failed')) {
-      throw new Error(diagnoses.map(d => d.signingUnavailableReason).join(', '));
+      const audit = await Promise.all(members.map(member => sessionAuditSummary(member, wallet.keygenSessionId)));
+      throw new Error(`${diagnoses.map(d => d.signingUnavailableReason).join(', ')}; audit=${JSON.stringify(audit)}`);
     }
     address = diagnoses[0].address;
     return diagnoses.every(d => d.canSign && d.hasCompleteKeyShare && d.address === address);
@@ -138,6 +148,15 @@ async function connect(member: Participant, group: Group, ethereum = false) {
 async function requests(member: Participant, walletId: string) {
   return (await send(member.page, 'MPC_LIST_SIGN_REQUESTS', { walletId })).items as
     { id: string; status: string; signature?: string }[];
+}
+
+async function sessionAuditSummary(member: Participant, sessionId: string) {
+  const { logs } = await send(member.page, 'MPC_GET_AUDIT_LOGS');
+  return (logs as { sessionId?: string; action?: string; message?: string; metadata?: unknown }[])
+    .filter(log => log.sessionId === sessionId)
+    .filter(log => /aux-info|wire-|stream-error|message-process|sign-request-(?:process|resum)/i.test(`${log.action} ${log.message}`))
+    .slice(-40)
+    .map(({ action, message, metadata }) => ({ action, message, metadata }));
 }
 
 test(localizedTitle('WL-MPC-001 两个插件连续签署文本和十六进制消息', 'WL-MPC-001 consecutive text and byte signatures'), async ({ group }) => {
@@ -246,4 +265,88 @@ test(localizedTitle('WL-MPC-008 三人建组后两名在线成员签名', 'WL-MP
     expect(value, error?.message).toBeTruthy();
     expect(verifyMessage(message, value)).toBe(getAddress(group.address));
   });
+});
+
+test(localizedTitle('WL-MPC-009 设备重新打开后恢复待处理签名', 'WL-MPC-009 resume a pending signature after a device restarts'), async ({ group }) => {
+  const [creator, peer] = group.members;
+  const { request, dapp } = await connect(creator, group);
+  try {
+    const previousIds = new Set((await requests(creator, group.walletId)).map(item => item.id));
+    await peer.context.close();
+    const message = 'MPC resume ' + randomUUID();
+    const result = await request('personal_sign', [message, group.address], '#approveSign');
+    expect(result.error?.message).toMatch(/^(Request timeout|MPC signing is waiting for other participants)$/i);
+    await dapp.close();
+
+    const added = (await requests(creator, group.walletId)).filter(item => !previousIds.has(item.id));
+    expect(added).toHaveLength(1);
+    const [pending] = added;
+    expect(pending?.status).toBe('pending');
+    expect(pending?.signature).toBeFalsy();
+
+    await reopenParticipant(peer);
+    const getRecovered = async (member: Participant) =>
+      (await requests(member, group.walletId)).find(item => item.id === pending!.id);
+    await expect.poll(() => getRecovered(creator), { timeout: 90_000 })
+      .toMatchObject({ status: 'completed', signature: expect.stringMatching(/^0x[0-9a-f]{130}$/i) });
+    const completed = await getRecovered(creator);
+    expect(verifyMessage(message, completed!.signature!)).toBe(getAddress(group.address));
+    expect(await getRecovered(peer)).toMatchObject({ status: 'completed', signature: completed!.signature });
+  } finally { await dapp.close(); }
+});
+
+test(localizedTitle('WL-MPC-010 签名轮次中两个插件先后重启', 'WL-MPC-010 both participants restart during signing rounds'), async ({ group }) => {
+  const [creator, peer] = group.members;
+  const { request, dapp } = await connect(creator, group);
+  const previousIds = new Set((await requests(creator, group.walletId)).map(item => item.id));
+  await peer.context.close();
+  const message = 'MPC round recovery ' + randomUUID();
+  try {
+    const result = await request('personal_sign', [message, group.address], '#approveSign');
+    expect(result.error?.message).toMatch(/^(Request timeout|MPC signing is waiting for other participants)$/i);
+  } finally { await dapp.close(); }
+
+  const added = (await requests(creator, group.walletId)).filter(item => !previousIds.has(item.id));
+  expect(added).toHaveLength(1);
+  const pending = added[0]!;
+  expect(pending.status).toBe('pending');
+  // Stop at observable protocol boundaries. Only counts leave the extension.
+  async function roundProgress(member: Participant, index: number) {
+    return member.page.evaluate(async ({ id, index }) => {
+      const { mpc_messages } = await (window as any).chrome.storage.local.get('mpc_messages');
+      const messages = Object.values<any>(mpc_messages ?? {}).filter(m => m.envelope?.request_id === id);
+      return {
+        sent: messages.filter(m => m.envelope?.sender_index === index).length,
+        received: messages.filter(m => m.envelope?.sender_index !== index).length,
+      };
+    }, { id: pending.id, index });
+  }
+  await expect.poll(async () => (await roundProgress(creator, 0)).sent).toBeGreaterThan(0);
+  await creator.context.close();
+  await reopenParticipant(peer);
+  await expect.poll(async () => {
+    const progress = await roundProgress(peer, 1);
+    return progress.sent > 0 && progress.received > 0;
+  }, { timeout: 60_000 }).toBe(true);
+  expect((await requests(peer, group.walletId)).find(item => item.id === pending.id)?.status).toBe('pending');
+  await peer.context.close();
+
+  await reopenParticipant(creator);
+  await reopenParticipant(peer);
+  let signature: string | undefined;
+  for (const member of group.members) {
+    const recovered = async () => (await requests(member, group.walletId)).filter(item => !previousIds.has(item.id));
+    try {
+      await expect.poll(recovered, { timeout: 90_000 }).toEqual([
+        expect.objectContaining({ id: pending.id, status: 'completed', signature: expect.stringMatching(/^0x[0-9a-f]{130}$/i) })
+      ]);
+    } catch (error) {
+      const audit = await Promise.all(group.members.map(participant => sessionAuditSummary(participant, pending.sessionId)));
+      throw new Error(`${error instanceof Error ? error.message : String(error)}; audit=${JSON.stringify(audit)}`);
+    }
+    const value = (await recovered())[0]!.signature!;
+    expect(verifyMessage(message, value)).toBe(getAddress(group.address));
+    if (signature) expect(value).toBe(signature);
+    signature = value;
+  }
 });
