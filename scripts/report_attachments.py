@@ -1,4 +1,4 @@
-"""Per-run Playwright evidence. Only reviewed pixels enter a shared report."""
+"""Per-run Playwright evidence. Shared screenshots are re-encoded without metadata."""
 import argparse
 import hashlib
 import io
@@ -68,6 +68,14 @@ def private_batch(root: Path, run: str, project: str) -> Path:
     return root / 'projects' / project / run if project else root / run
 
 
+def publish_pixels(target: Path, pixels, fmt: str):
+    buf = io.BytesIO()
+    pixels.save(buf, format=fmt)
+    if buf.tell() > MAX_BYTES:
+        raise ValueError('Oversized screenshot')
+    write_file(target, buf.getvalue())
+
+
 def approve(private: Path, public: Path, name: str, masked: Path | None = None):
     """Install an approved derivative at the URL already in both language reports."""
     match = IMAGE_NAME.fullmatch(name)
@@ -81,9 +89,7 @@ def approve(private: Path, public: Path, name: str, masked: Path | None = None):
         if edited.size != pixels.size:
             raise ValueError('Masked screenshot dimensions differ')
         pixels = edited
-    buf = io.BytesIO()
-    pixels.save(buf, format=fmt)
-    write_file(public / 'data' / name, buf.getvalue())
+    publish_pixels(public / 'data' / name, pixels, fmt)
 
 
 if __name__ == '__main__':
