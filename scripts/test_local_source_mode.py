@@ -110,6 +110,36 @@ class LocalSourceModeTests(unittest.TestCase):
                 manager.grant_project_test_role(ROOT, {}, "http://127.0.0.1:2222", fixture)
             run.assert_not_called()
 
+    def test_project_source_dependency_includes_real_ai_fixture(self):
+        manifest = json.loads((ROOT / "local-test-dependencies.json").read_text(encoding="utf-8"))
+        self.assertIn("project-ai", manifest["projects"]["project"]["services"])
+        self.assertEqual(manifest["services"]["project-ai"]["kind"], "fixture")
+        self.assertEqual(manifest["services"]["project-ai"]["image"], "dootask/ai:0.5.4")
+
+    def test_local_source_readiness_does_not_require_a_fixed_ai_fixture_port(self):
+        from local_test_readiness import plan
+        import local_test_readiness as readiness
+
+        config = {
+            "projects": {"project": {"repositories": ["project"], "services": ["project-ai"]}},
+            "services": {"project-ai": {"kind": "fixture", "image": "dootask/ai:0.5.4"}},
+        }
+        with mock.patch.object(readiness, "repository_status", return_value={"status": "ready"}), \
+             mock.patch.object(readiness, "tcp_ready") as ready:
+            result = plan(config, Path("/source"), ["project"], {}, True, 10000, True)
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["services"][0]["name"], "project-ai")
+        ready.assert_not_called()
+
+    def test_manager_delegates_project_fixture_cleanup_to_its_ownership_checks(self):
+        manager = load_manager()
+        item = {"name": "project-ai-container", "resource": "tester-project-ai-1234abcd-service"}
+        with mock.patch.object(manager.project_ai_fixture, "stop_resource", return_value=True) as stop, \
+             mock.patch.object(manager.subprocess, "run") as run:
+            manager.stop_item(item)
+        stop.assert_called_once_with(item)
+        run.assert_not_called()
+
     def test_full_run_selection_uses_validated_configured_projects(self):
         from local_test_readiness import select_projects
 
@@ -436,6 +466,26 @@ class LocalSourceModeTests(unittest.TestCase):
         self.assertEqual(api_command[1:3], ["--mode", "api"])
         self.assertEqual(worker_command[1:3], ["--mode", "worker"])
         self.assertNotIn("--port", worker_command)
+
+    def test_router_main_e2e_instance_has_a_separate_high_api_budget(self):
+        manager = load_manager()
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "router.yaml"
+            config.write_text(
+                "rate_limit:\n"
+                "  critical_rate_limit_duration_seconds: 1200\n"
+                "  global_api_rate_limit: 480\n"
+                "  global_api_rate_limit_duration_seconds: 180\n"
+                "  global_web_rate_limit: 240\n"
+            )
+
+            manager.configure_router_e2e_rate_limits(config)
+
+            contents = config.read_text()
+            self.assertIn("critical_rate_limit_duration_seconds: 2", contents)
+            self.assertIn("global_api_rate_limit: 10000", contents)
+            self.assertIn("global_api_rate_limit_duration_seconds: 180", contents)
+            self.assertIn("global_web_rate_limit: 240", contents)
 
     def test_router_admission_instances_use_loopback_and_a_shared_isolated_redis_db(self):
         manager = load_manager()

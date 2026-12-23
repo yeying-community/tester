@@ -30,6 +30,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from local_test_readiness import DEFAULT_CONFIG, LOOPBACK_HOSTS, configured_source_remote, read_env, select_projects
+import project_ai_fixture
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -184,6 +185,23 @@ def should_update_node_identity_redirect(projects: list[str]) -> bool:
 
 def should_create_node_fixture(services: list[str]) -> bool:
     return "node-api" in services
+
+
+def configure_router_e2e_rate_limits(config: Path) -> None:
+    """Keep the local full-suite API budget clear of functional test traffic.
+
+    The Router browser suite loads several API-backed views in bursts. Product
+    rate-limit behavior has dedicated isolated fixtures, so the loopback-only
+    main E2E instance uses a wider general API window to avoid cross-test
+    interference during a full regression run.
+    """
+    private_yaml_copy(config, config, {
+        "rate_limit": {
+            "critical_rate_limit_duration_seconds": 2,
+            "global_api_rate_limit": 10_000,
+            "global_api_rate_limit_duration_seconds": 180,
+        },
+    })
 
 
 def start_router_redis_fixture(database: str, started: list[dict], image: str) -> str:
@@ -1370,6 +1388,7 @@ def start(args: argparse.Namespace) -> int:
     base = read_env(args.env_file)
     ports = local_service_ports(base)
     services = list(dict.fromkeys(service for name in projects for service in config["projects"][name]["services"]))
+    project_ai_provider = project_ai_fixture.model_provider({**os.environ, **base}) if "project-ai" in services else None
     database_names = {}
     if "warehouse-webdav" in services and "warehouse-api" not in services:
         services.append("warehouse-api")
@@ -1458,7 +1477,7 @@ def start(args: argparse.Namespace) -> int:
         "node-api", "node-web", "router-api", "router-worker", "router-web",
         "warehouse-api", "warehouse-webdav", "warehouse-admin", "warehouse-web",
         "chat-web", "social-platform", "social-server", "social-rtc", "social-identity", "social-web",
-        "project-api", "knowledge-api", "knowledge-web", "orchestrator-api", "orchestrator-web",
+        "project-ai", "project-api", "knowledge-api", "knowledge-web", "orchestrator-api", "orchestrator-web",
     ))}
     services.sort(key=lambda name: order.get(name, 999))
     started: list[dict] = []
@@ -1514,13 +1533,13 @@ def start(args: argparse.Namespace) -> int:
                 private_yaml_copy(router_config, router_config, {
                     "database": {"log_sql_dsn": ""},
                     "feature": {"debug": False},
-                    "rate_limit": {"critical_rate_limit_duration_seconds": 2},
                     "metrics": {"enabled": True, "queue_size": 10, "success_rate_threshold": 0.8, "auto_recover_after_seconds": 4},
                     "operation": {"top_up_mode": "redirect", "top_up_link": overrides["ROUTER_BASE_URL"] + "/fixture-cashier",
                                   "top_up_sign_secret": secrets.token_urlsafe(32), "top_up_callback_token": callback_token,
                                   "top_up_api_create_url": "", "top_up_api_query_url": ""},
                     "notify": {"provider": "", "webhook_url": "", "secret": "", "token": ""},
                 })
+                configure_router_e2e_rate_limits(router_config)
                 router_test_env["ROUTER_LOCAL_TOPUP_CALLBACK_TOKEN"] = callback_token
 
             build_for("router", sources["router"], stamps, env)
@@ -1538,6 +1557,11 @@ def start(args: argparse.Namespace) -> int:
 
         for name in services:
             if name in MIDDLEWARE_NAMES:
+                continue
+            if name == "project-ai":
+                project_ai_fixture.start_fixture(
+                    sources["project"], "tester-project-ai-" + secrets.token_hex(8), logs, started,
+                )
                 continue
             group = name.split("-", 1)[0]
             if name in SOCIAL_BACKEND_SERVICES and group in started_groups:
@@ -1640,6 +1664,8 @@ def start(args: argparse.Namespace) -> int:
                         check=True, timeout=60,
                     )
                 grant_project_test_role(cwd, process_env, overrides["PROJECT_BASE_URL"], project_test_env)
+                if project_ai_provider:
+                    project_ai_fixture.configure_provider(overrides["PROJECT_BASE_URL"], project_test_env, project_ai_provider)
             if name == "warehouse-api" and warehouse_fixture and database_names.get("warehouse"):
                 seed_warehouse_fixture_user(
                     source_root / "warehouse" / "config.yaml",
@@ -1777,6 +1803,8 @@ def stop(args: argparse.Namespace) -> int:
 
 
 def stop_item(item: dict) -> None:
+    if project_ai_fixture.stop_resource(item):
+        return
     if item.get("name") == "router-redis":
         name = item.get("container", "")
         if not re.fullmatch(r"tester-router-redis-[a-f0-9]{8}", name):

@@ -46,6 +46,8 @@ Router 使用命名形如 `tester_router_e2e_<随机后缀>` 的独立 PostgreSQ
 
 Router 源码测试为每批启动一个绑定回环随机端口的临时 Redis 容器。跨实例用例的主实例和对等实例共用同一 PostgreSQL 临时库和 Redis 逻辑库 0。对等实例通过 `ROUTER_PEER_BASE_URL` 访问，使用 `api` 模式并启用渠道元数据内存缓存，缓存仍以共享数据库和 Redis 为依据。启动配置不包含已移除的 `node.type` 主从角色。入口通用限流实例使用独立 PostgreSQL 测试库和 Redis 逻辑库 1。模型 API 准入与输出速度实例使用主实例的临时 PostgreSQL 库和 Redis 逻辑库 2，两个 API 进程均配置用户 RPM、并发、估算输出 TPS 及 Token 默认上限。启动失败或批次结束时，启动器回收这个容器。默认测试镜像为 `redis:7.2.6-alpine`，可用 `TESTER_ROUTER_REDIS_IMAGE` 指定本机可用的兼容镜像。
 
+主 Router E2E 实例仅绑定回环地址，其通用 API 请求额度设为每 180 秒 10,000 次，避免整轮 Playwright 页面加载的请求突发互相干扰。产品关键接口和模型 API 的专用限流行为仍由隔离实例验证。该覆盖只写入本批次私有源码配置，不更改产品默认值或部署配置。
+
 Codex CLI 用例为每次会话创建独立的 `HOME` 和 `CODEX_HOME`。在 Linux 和 macOS 上，每次 CLI 调用还使用独立进程组。命令完成、失败或超时后，夹具先终止本次调用遗留的子进程，再回收临时目录，避免插件后台下载与目录删除并发。目录删除使用有界重试，清理失败仍应使测试失败。
 
 单独运行 Node 时，启动器会在本地 PostgreSQL 中创建 `tester_node_e2e_<随机后缀>` 数据库，由 Node 启动时执行迁移。每批生成一份临时加密 vault 和管理员钱包，供测试创建、审批和下线独立应用。断连用例只拒绝该临时库的连接，在同一实例中检查存活、就绪和恢复。批次退出会删除临时库和凭证。包含 Node API 的全量及跨项目批次也使用临时数据库。Router 用例在该库登记本轮回调。
@@ -90,6 +92,43 @@ Project 源码批次使用 Deployer 的本地 `mysql` 容器。启动器创建 `
 Project 的 Composer 依赖必须按 detached worktree 自己的 `composer.lock` 安装到该 worktree 的 `vendor/`。不能把 `/root/code/project/vendor` 链接到批次 worktree，因为 Composer 生成的 autoload 路径会绑定生成它的旧源码 checkout。否则社区 main 新增的控制器可能无法自动加载，Laravel 会在 migration 前报 `Invalid route action`，整个批次会以环境启动失败结束。依赖安装日志保存在私有运行目录 `logs/composer-project.log`，相同 lock 文件在对应 worktree 中只需安装一次。安装默认最多重试 3 次，每次最多 600 秒，可用 `TESTER_COMPOSER_INSTALL_ATTEMPTS` 和 `TESTER_COMPOSER_INSTALL_TIMEOUT` 调整。
 
 Project 的 Vite 构建生成 `public/manifest.json`，供 Laravel 加载界面资源。
+
+### Project 的真实 AI 项目生成
+
+新建项目向导以用户填写的目标调用真实模型生成项目配置。源码批次为此启动 `dootask/ai:0.5.4` 和 `redis:7.2.6-alpine` 两个临时容器。两者使用独立 Docker 网络，Redis 不发布主机端口，AI 服务只发布随机回环端口。测试机需要预先拉取这两个镜像，批次启动过程中不会隐式下载镜像。
+
+启动器先检查 AI 服务 `/health` 确认 Redis 已连接，再将本轮安装信息写入受管理 Project worktree。共享 checkout 和既有应用安装信息保持不变。该夹具关闭与项目生成无关的知识库索引，不声明覆盖 RAG 场景。
+
+模型配置复用私有 `.env.local` 中已有的 `ROUTER_PERSONAL_UPSTREAM_BASE_URL`、`ROUTER_PERSONAL_UPSTREAM_KEY` 和 `ROUTER_PERSONAL_UPSTREAM_MODEL`，三项必须完整。启动器使用本轮管理员测试成员登录、进入管理员模式，再通过 Project 设置 API 保存配置，随后退出会话。密钥仅写入本轮可销毁数据库，不进入公开报告或源码。同步生成由 Project 后端直接请求已配置的真实模型提供商。
+
+```plantuml
+@startuml
+title Project 新建项目向导的真实依赖
+participant "源码启动器" as Runner
+component "本轮 AI Assistant" as AI
+database "本轮 AI Redis" as Redis
+component "本轮 Project API" as Project
+database "本轮 Project MySQL" as DB
+participant "真实模型提供商" as Provider
+actor "Playwright 浏览器" as Browser
+Runner -> AI : 启动真实容器
+AI -> Redis : 连接
+Runner -> AI : GET /health
+AI --> Runner : healthy / redis connected
+Runner -> Project : 登录、切换管理员模式、保存模型配置
+Project -> DB : 保存本轮私有设置
+Browser -> Project : 填写目标并提交创建项目
+Project -> Provider : chat/completions
+Provider --> Project : 生成配置
+Project -> DB : 创建项目
+Project --> Browser : 返回项目并跳转面板
+Runner -> AI : 批次退出后删除容器
+Runner -> Redis : 删除容器和独立网络
+Runner -> DB : 删除数据库和账号
+@enduml
+```
+
+镜像缺失、模型配置不完整或真实生成失败都会保留为失败。用例不会用固定生成结果、拦截创建请求或跳过测试掩盖问题。私有启动日志为 `logs/project-ai.log`。正常退出和启动异常都会按逆序清理本轮安装信息、两个容器和独立网络。
 
 Social 和 Project 的通行证用例在本轮 Node 数据库登记各自的应用及回调地址，由本轮 Node API 创建授权请求，浏览器访问本轮 Node Web 完成通行证页面交互。
 
